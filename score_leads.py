@@ -78,7 +78,9 @@ def _snapshot_csv_input(csv_file, max_bytes, encoding):
     return io.BytesIO(raw)
 
 
-def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, **options):
+def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", max_bytes=None, expected_sha256=None, skip_initial_space=False, **options):
+    if not isinstance(skip_initial_space, bool):
+        raise ValueError("skip_initial_space must be a boolean.")
     if encoding not in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
         raise ValueError("Unsupported input encoding.")
     if max_rows is not None and (isinstance(max_rows, bool) or not isinstance(max_rows, int) or not 1 <= max_rows <= 10_000_000):
@@ -98,9 +100,9 @@ def _read_csv_input(csv_file, delimiter=",", max_rows=None, encoding="utf-8", ma
             raise ValueError("CSV input SHA-256 does not match the expected digest.")
     elif max_bytes is not None:
         csv_file = _snapshot_csv_input(csv_file, max_bytes, encoding)
-    _reject_duplicate_headers(csv_file, delimiter, encoding=encoding)
+    _reject_duplicate_headers(csv_file, delimiter, encoding=encoding, skip_initial_space=skip_initial_space)
     try:
-        frame = pd.read_csv(csv_file, **({"encoding": encoding} if encoding != "utf-8" else {}), **options, **({"sep": delimiter} if delimiter != "," else {}))
+        frame = pd.read_csv(csv_file, **({"skipinitialspace": True} if skip_initial_space else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **options, **({"sep": delimiter} if delimiter != "," else {}))
     except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
         raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
     if max_rows is not None and len(frame) > max_rows:
@@ -117,7 +119,7 @@ def escape_csv_formulas(frame):
     return frame.apply(lambda column: column.map(escape))
 
 
-def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
+def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8", skip_initial_space=False):
     """Inspect original UTF-8 CSV headers without taking ownership of streams."""
     def header_lines(source):
         # csv.reader needs physical lines even for StringIO objects whose default
@@ -136,6 +138,8 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
                     first = False
                     if char == "\ufeff":
                         continue
+                if char == "\x00":
+                    raise ValueError("CSV headers must not contain NUL characters.")
                 chars.append(char)
                 if char == "\r":
                     following = source.read(1)
@@ -160,7 +164,7 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
         opener = {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open}.get(Path(csv_file).suffix, open)
         try:
             with opener(csv_file, mode="rt", encoding=encoding, newline="") as source:
-                headers = next(csv.reader(header_lines(source), delimiter=delimiter), [])
+                headers = next(csv.reader(header_lines(source), delimiter=delimiter, skipinitialspace=skip_initial_space), [])
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
     else:
@@ -170,7 +174,7 @@ def _reject_duplicate_headers(csv_file, delimiter=",", encoding="utf-8"):
         binary = isinstance(csv_file.read(0), bytes)
         source = io.TextIOWrapper(csv_file, encoding=encoding, newline="") if binary else csv_file
         try:
-            headers = next(csv.reader(header_lines(source), delimiter=delimiter), [])
+            headers = next(csv.reader(header_lines(source), delimiter=delimiter, skipinitialspace=skip_initial_space), [])
         except (EOFError, lzma.LZMAError, zlib.error, csv.Error) as exc:
             raise ValueError("CSV input is corrupt or incomplete, or its header exceeds parser limits.") from exc
         finally:
@@ -231,6 +235,7 @@ def score_leads(
     encoding="utf-8",
     max_bytes=None,
     expected_sha256=None,
+    skip_initial_space=False,
 ):
     try:
         if isinstance(regularization_c, (bool, np.bool_)) or not isinstance(regularization_c, Real) or not np.isfinite(regularization_c) or not 1e-12 <= regularization_c <= 1000:
@@ -247,7 +252,7 @@ def score_leads(
         if id_column is not None and (not isinstance(id_column, str) or not id_column.strip() or id_column in set(FEATURE_COLUMNS) | {"converted", "priority", "conversion_probability"}):
             raise ValueError("Lead ID column must be a distinct source identifier.")
         id_options = {"converters": {id_column: lambda value: "__id__" + value}} if id_column is not None else {}
-        df = _read_csv_input(csv_file, delimiter, **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **(id_options if scoring_file is None else {}))
+        df = _read_csv_input(csv_file, delimiter, **({"skip_initial_space": True} if skip_initial_space else {}), **({"expected_sha256": expected_sha256} if expected_sha256 is not None else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **(id_options if scoring_file is None else {}))
         missing = REQUIRED_COLUMNS.difference(df.columns)
         if missing:
             raise ValueError(f"CSV must include: {', '.join(sorted(missing))}")
@@ -278,7 +283,7 @@ def score_leads(
         training_features = df[FEATURE_COLUMNS].copy()
         training_labels = df["converted"].astype(int).copy()
         if scoring_file is not None:
-            candidates = _read_csv_input(scoring_file, delimiter, **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **id_options)
+            candidates = _read_csv_input(scoring_file, delimiter, **({"skip_initial_space": True} if skip_initial_space else {}), **({"max_bytes": max_bytes} if max_bytes is not None else {}), **({"encoding": encoding} if encoding != "utf-8" else {}), **({"max_rows": max_rows} if max_rows is not None else {}), **id_options)
             missing = set(FEATURE_COLUMNS).difference(candidates.columns)
             if missing:
                 raise ValueError(f"Scoring CSV must include: {', '.join(sorted(missing))}")
@@ -409,6 +414,7 @@ def main(argv=None):
     parser.add_argument("--encoding", choices=("utf-8", "utf-8-sig", "cp1252", "latin-1"), default="utf-8", help="Input CSV text encoding; output encoding remains UTF-8")
     parser.add_argument("--max-input-bytes", type=int, help="Snapshot and bound each decompressed CSV input (1..67108864 bytes)")
     parser.add_argument("--expect-input-sha256", help="Require the main CSV input to match this SHA-256 of decompressed bytes")
+    parser.add_argument("--skip-initial-space", action="store_true", help="Ignore spaces after delimiters consistently in headers and data")
     args = parser.parse_args(argv)
     if args.max_input_bytes is not None and not 1 <= args.max_input_bytes <= 64 * 1024 * 1024:
         parser.error("--max-input-bytes must be from 1 to 67108864")
@@ -467,6 +473,8 @@ def main(argv=None):
         scoring_options["max_bytes"] = args.max_input_bytes
     if args.expect_input_sha256 is not None:
         scoring_options["expected_sha256"] = args.expect_input_sha256
+    if args.skip_initial_space:
+        scoring_options["skip_initial_space"] = True
     if args.max_input_rows is not None:
         scoring_options["max_rows"] = args.max_input_rows
     if delimiter != ",":
