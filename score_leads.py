@@ -391,6 +391,7 @@ def score_leads(
         if top_n is not None and top_n < len(df):
             df = df.head(top_n).copy()
         df.attrs["training_population"] = {"samples": len(training_labels), "converted": int(training_labels.sum()), "not_converted": int((training_labels == 0).sum()), "conversion_rate_percent": float(training_labels.mean() * 100)}
+        df.attrs["model_configuration"] = {"regularization_c": float(regularization_c), "balance_classes": balance_classes, "medium_threshold": float(medium_threshold), "high_threshold": float(high_threshold)}
         df.attrs["scored_lead_count"] = scored_lead_count
 
         print("\n===== Lead Conversion Scoring =====")
@@ -430,6 +431,8 @@ def export_lead_summary(result, output_path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"lead_count": len(result), "scored_lead_count": int(result.attrs.get("scored_lead_count", len(result))), "priority_counts": {tier: int((result["priority"] == tier).sum()) for tier in ("High", "Medium", "Low")},
                "average_conversion_probability": float(result["conversion_probability"].mean()) if len(result) else None}
+    if "model_configuration" in result.attrs:
+        payload["model_configuration"] = result.attrs["model_configuration"]
     if "training_population" in result.attrs:
         payload["training_population"] = result.attrs["training_population"]
     temporary = None
